@@ -1,0 +1,95 @@
+name: Build plugin
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    outputs:
+      version: ${{ steps.package.outputs.version }}
+      file: ${{ steps.package.outputs.file }}
+    steps:
+      - uses: actions/checkout@v7
+
+      # Latest Space Engineers Dedicated Server DLLs (anonymous Steam) + latest Torch build.
+      - name: Download Space Engineers and Torch binaries
+        shell: pwsh
+        run: ./tools/Setup-Binaries.ps1
+
+      - uses: microsoft/setup-msbuild@v3
+
+      - name: Build
+        run: msbuild "GPS Organizer.sln" /p:Configuration=Release /p:Platform=x64 /m /v:minimal
+
+      # The project's "Zip" target packs the output folder into Build/GPS Organizer.zip, the
+      # format Torch loads from its Plugins folder: manifest.xml + every *.dll in the archive.
+      - name: Verify and name the plugin package
+        id: package
+        shell: pwsh
+        run: |
+          $zipPath = 'Build/GPS Organizer.zip'
+          if (-not (Test-Path -LiteralPath $zipPath)) { throw "$zipPath was not produced by the build." }
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $zipPath))
+          try { $entries = @($zip.Entries | ForEach-Object { $_.FullName -replace '\\', '/' }) }
+          finally { $zip.Dispose() }
+          $entries | ForEach-Object { Write-Host "  $_" }
+
+          foreach ($required in 'manifest.xml', 'GPS Organizer.dll') {
+              if ($entries -notcontains $required) { throw "$required is missing from the plugin package." }
+          }
+          # Game and Torch assemblies are referenced with Private=False and must never be shipped.
+          $leaked = @($entries | Where-Object { $_ -match '^(Sandbox|SpaceEngineers|VRage|Torch|NLog)[^/]*\.(dll|exe)$' })
+          if ($leaked.Count -gt 0) { throw "Game/Torch binaries must not be packaged: $($leaked -join ', ')" }
+
+          $version = ([xml](Get-Content -LiteralPath manifest.xml)).PluginManifest.Version
+          if ($version -notmatch '^v\d+(\.\d+)+$') { throw "Unexpected version '$version' in manifest.xml (expected e.g. v1.0.8.8)." }
+          $artifact = "GPS-Organizer-$version.zip"
+          Copy-Item -LiteralPath $zipPath -Destination $artifact
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "file=$artifact" >> $env:GITHUB_OUTPUT
+
+      # Uploaded as-is (not re-zipped): the downloaded file goes straight into Torch's Plugins folder.
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ steps.package.outputs.file }}
+          archive: false
+          if-no-files-found: error
+
+  # Publishes a GitHub release once per plugin version: after a merge to main that bumps
+  # <Version> in manifest.xml. Pull request builds stay as Actions artifacts only.
+  release:
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.build.outputs.file }}
+          skip-decompress: true # keep the plugin zip as-is
+
+      - name: Create the release for this version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+          FILE: ${{ needs.build.outputs.file }}
+        run: |
+          if gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "Release $VERSION already exists. Bump <Version> in manifest.xml to publish a new one."
+            exit 0
+          fi
+          gh release create "$VERSION" "$FILE" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "GPS Organizer $VERSION" \
+            --generate-notes
